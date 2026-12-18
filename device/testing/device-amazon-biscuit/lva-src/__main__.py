@@ -1072,6 +1072,7 @@ def process_audio(state: ServerState, mic, block_size: int):
     near_peak: dict = {}
     near_fired: dict = {}
     was_above: dict = {}
+    near_key: dict = {}
     webrtc: Optional[WebRTCProcessor] = None
     wake_agc: Optional[WakeInputAgc] = None
     if state.wake_input_agc is not None:
@@ -1274,11 +1275,28 @@ def process_audio(state: ServerState, mic, block_size: int):
                             # same comparison; the score is needed for the
                             # log and for near misses, so do it here.
                             near = getattr(state, "wake_near_miss_score", 0.0) or 0.0
+                            key = (id(wake_word), threshold)
+                            if near_key.get(wake_word_index) != key:
+                                # Another model or cutoff in this slot: a rise
+                                # in progress belonged to the old one.
+                                near_key[wake_word_index] = key
+                                near_peak.pop(wake_word_index, None)
+                                near_fired.pop(wake_word_index, None)
+                                was_above.pop(wake_word_index, None)
                             for micro_input in micro_inputs:
                                 prob = wake_word.process_streaming_prob(micro_input)
                                 if prob is None:
                                     continue
-                                above = prob > threshold
+                                # Exactly the library's test, NaN included.
+                                above = not (prob <= threshold)
+                                # The model runs once per `stride` feature
+                                # frames and returns 0.0 for the frames in
+                                # between, which are not scores. It clears
+                                # _features when it has run.
+                                if getattr(wake_word, "_features", None):
+                                    if above:
+                                        activated = True
+                                    continue
                                 if above:
                                     if not was_above.get(wake_word_index):
                                         _LOGGER.info(
@@ -1308,7 +1326,12 @@ def process_audio(state: ServerState, mic, block_size: int):
                                         )
                                         satellite = state.satellite
                                         if satellite is not None and not state.muted:
-                                            satellite.wake_near_miss(wake_word.wake_word, peak)  # type: ignore[union-attr]
+                                            try:
+                                                satellite.wake_near_miss(wake_word.wake_word, peak)  # type: ignore[union-attr]
+                                            except Exception:  # pylint: disable=broad-except
+                                                # A diagnostic must never cost
+                                                # the wake or stop word below.
+                                                _LOGGER.exception("Could not record a near miss")
                                 else:
                                     near_fired.pop(wake_word_index, None)
                         elif isinstance(wake_word, OpenWakeWord):
