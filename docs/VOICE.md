@@ -26,6 +26,7 @@ streaming.
 | --- | --- | --- |
 | First word after "Alexa" clipped | The detection block, and everything before it, arrived while not streaming and was dropped | `--wake-preroll-seconds` (0.2 s on Biscuit) replays the newest blocks right after the `VoiceAssistantRequest` |
 | A reply given as the answer ends is lost | `--continue-conversation-delay` 0.5 s, with audio dropped during it | Planned: no delay, replay only audio after playback finished, then tune 50-150 ms of overlap |
+| False wakes hold the mic for 15 s (15 of the kitchen's 21 runs in one day had no words) | Nothing ended a run with no speech before Home Assistant's own timeout | `--wake-no-speech-seconds` (3 s on Biscuit) ends a wake-word run that has had no `STT_VAD_START`; `--wake-clip-dir` (opt-in) saves the audio around each wake for threshold tuning |
 | No barge-in: "Alexa" during an answer is ignored | `wakeup()` rejects a wake word while a run is active, and the assistant feed has no echo cancellation | Planned, see below |
 
 ### Pre-roll
@@ -36,6 +37,21 @@ had opened earlier. Sender and replay are on the same audio thread, so nothing
 interleaves. Too much pre-roll includes the end of "Alexa" itself, which
 speech-to-text then transcribes; 200-300 ms back from the end of the detection
 block is the useful range.
+
+### False wakes
+
+Over 136 logged runs, every recognised command had `STT_VAD_START` before its
+transcript, and in the six with HA debug timing it came 1.07-1.79 s after the
+run started. The runs a 3 s cutoff ends had `STT_VAD_END` with no start: silent
+false wakes. The cutoff is enforced only after the process has seen Home
+Assistant send `STT_VAD_START` once. Each wake logs `Speech N s after the wake
+word`, so the margin can be checked on real use.
+
+Wake clips save the 2 s before and at the detection, the audio the model fired
+on, which Home Assistant never receives, plus up to 3 s after. They are named by
+outcome (`speech`, `nospeech`, `nospeech-kept`, `ended`), so the model can be
+rerun over them at other cutoffs. They record the room around every wake, so
+they are off unless `VA_WAKE_CLIP_DIR` is set.
 
 ### Barge-in
 

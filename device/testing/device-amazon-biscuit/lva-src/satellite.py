@@ -8,18 +8,22 @@
 # Changed by liamtw22 and contributors, 2026, for the Amazon Echo Dot
 # (2nd gen) postmarketOS port. The upstream copyright is unchanged.
 # Changes: registration of the peripheral entities, timer ring ownership and
-#   re-display, ducking, qualification instrumentation, and wake pre-roll
-#   (the command audio just before and at the wake word is sent, not dropped).
+#   re-display, ducking, qualification instrumentation, wake pre-roll (the
+#   command audio just before and at the wake word is sent, not dropped), the
+#   no-speech wake timeout, and saved wake clips.
 """Voice satellite protocol."""
 
 from . import qualification_v1 as _qualification_v1
 import asyncio
 import hashlib
 import logging
+import os
 import posixpath
+import queue
 import shutil
 import threading
 import time
+import wave
 import zlib
 from collections import deque
 from collections.abc import Iterable
@@ -105,6 +109,52 @@ DEVICE_MANUFACTURER = "Amazon"
 DEVICE_MODEL = "Echo Dot (2nd Gen)"
 
 _HAS_AUDIO_DATA2 = "data2" in {f.name for f in VoiceAssistantAudio.DESCRIPTOR.fields}
+
+# Wake clips: see VoiceSatelliteProtocol._begin_wake_clip().
+WAKE_CLIP_PRE_S = 2.0
+WAKE_CLIP_POST_S = 3.0
+WAKE_CLIP_POST_MAX_BYTES = int(WAKE_CLIP_POST_S * 16000) * 2
+_WAKE_CLIP_QUEUE: "Optional[queue.Queue]" = None
+_WAKE_CLIP_LOCK = threading.Lock()
+
+
+def _wake_clip_writer() -> "queue.Queue":
+    global _WAKE_CLIP_QUEUE  # pylint: disable=global-statement
+    with _WAKE_CLIP_LOCK:
+        if _WAKE_CLIP_QUEUE is None:
+            _WAKE_CLIP_QUEUE = queue.Queue(maxsize=16)
+            threading.Thread(
+                target=_wake_clip_loop, args=(_WAKE_CLIP_QUEUE,), name="wake-clips", daemon=True
+            ).start()
+        return _WAKE_CLIP_QUEUE
+
+
+def _wake_clip_loop(q: "queue.Queue") -> None:
+    while True:
+        directory, keep, stamp, wake_word, outcome, pre, post = q.get()
+        try:
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            safe_word = "".join(c if c.isalnum() else "_" for c in wake_word)[:32] or "wake"
+            name = "%s-%03d-%s-%s-pre%dms.wav" % (
+                time.strftime("%Y%m%dT%H%M%S", time.localtime(stamp)),
+                int((stamp % 1) * 1000),
+                outcome,
+                safe_word,
+                len(pre) // 32,
+            )
+            tmp = os.path.join(directory, "." + name)
+            with wave.open(tmp, "wb") as out:
+                out.setnchannels(1)
+                out.setsampwidth(2)
+                out.setframerate(16000)
+                out.writeframes(pre + post)
+            os.replace(tmp, os.path.join(directory, name))
+            clips = sorted(f for f in os.listdir(directory) if f.endswith(".wav") and not f.startswith("."))
+            for old in clips[: max(0, len(clips) - keep)]:
+                os.unlink(os.path.join(directory, old))
+            _LOGGER.debug("Saved wake clip %s", name)
+        except Exception:  # pylint: disable=broad-except
+            _LOGGER.exception("Could not save wake clip")
 
 # BISCUIT: how long HA has to come back from a reconnect LVA forced before the
 # ring is told it is disconnected after all.
@@ -433,6 +483,12 @@ class VoiceSatelliteProtocol(APIServer):
         self._preroll: Deque[Tuple[bytes, Optional[bytes]]] = deque()
         self._preroll_bytes = 0
         self._preroll_at = 0.0  # monotonic time of the newest kept block
+        # No-speech timeout and wake clip; see _arm_no_speech().
+        self._no_speech_gen = 0
+        self._no_speech_timer: Optional[threading.Timer] = None
+        self._swallow_run_end = False
+        self._clip: Optional[Dict[str, Any]] = None
+        self._wake_stream_at: Optional[float] = None
         self._tts_url: Optional[str] = None
         self._tts_played = False
         self._continue_conversation = False
@@ -821,6 +877,37 @@ class VoiceSatelliteProtocol(APIServer):
 
     def handle_voice_event(self, event_type: VoiceAssistantEventType, data: Dict[str, str]) -> None:
         _LOGGER.info("Voice event: type=%s, data=%s", event_type.name, data)
+
+        if self._swallow_run_end:
+            # The run this satellite ended for want of speech; its end must not
+            # end a run started since. Anything but its RUN_END means it is over.
+            if event_type == VoiceAssistantEventType.VOICE_ASSISTANT_RUN_END:
+                self._swallow_run_end = False
+                return
+            if event_type == VoiceAssistantEventType.VOICE_ASSISTANT_RUN_START:
+                self._swallow_run_end = False
+            else:
+                return
+
+        if event_type == VoiceAssistantEventType.VOICE_ASSISTANT_STT_VAD_START:
+            # Home Assistant heard speech: the wake was real enough to keep.
+            self.state.wake_vad_seen = True
+            if self._wake_stream_at is not None:
+                # The evidence for wake_no_speech_seconds: how long after the
+                # wake word Home Assistant hears the start of a command.
+                _LOGGER.info("Speech %.2f s after the wake word", time.monotonic() - self._wake_stream_at)
+                self._wake_stream_at = None
+            self._cancel_no_speech()
+            self._finish_wake_clip("speech")
+        elif event_type in (
+            VoiceAssistantEventType.VOICE_ASSISTANT_RUN_END,
+            VoiceAssistantEventType.VOICE_ASSISTANT_ERROR,
+            VoiceAssistantEventType.VOICE_ASSISTANT_STT_VAD_END,
+            VoiceAssistantEventType.VOICE_ASSISTANT_STT_END,
+        ):
+            self._wake_stream_at = None
+            self._cancel_no_speech()
+            self._finish_wake_clip("ended")
 
         if event_type == VoiceAssistantEventType.VOICE_ASSISTANT_RUN_START:
             self._tts_url = data.get("url")
@@ -1250,6 +1337,25 @@ class VoiceSatelliteProtocol(APIServer):
     def _preroll_seconds(self) -> float:
         return max(0.0, min(float(getattr(self.state, "wake_preroll_seconds", 0.0) or 0.0), self.PREROLL_KEEP_S))
 
+    def _keep_seconds(self) -> float:
+        """How much idle audio to keep: enough for pre-roll and wake clips."""
+        keep = self._preroll_seconds()
+        if getattr(self.state, "wake_clip_dir", None):
+            keep = max(keep, WAKE_CLIP_PRE_S)
+        return keep
+
+    def _snapshot_idle(self, seconds: float) -> bytes:
+        """The newest `seconds` of kept idle audio, oldest first, uncleared."""
+        want = int(seconds * 16000) * 2
+        out: List[bytes] = []
+        have = 0
+        for audio_chunk, _ in reversed(self._preroll):
+            if have >= want:
+                break
+            out.append(audio_chunk)
+            have += len(audio_chunk)
+        return b"".join(reversed(out))
+
     def _clear_preroll(self) -> None:
         self._preroll.clear()
         self._preroll_bytes = 0
@@ -1284,6 +1390,122 @@ class VoiceSatelliteProtocol(APIServer):
         for audio_chunk, audio_chunk_2 in blocks:
             self._send_audio(audio_chunk, audio_chunk_2)
 
+    # ------------------------------------------------------------------
+    # BISCUIT: give up on a wake that no one speaks after
+    # ------------------------------------------------------------------
+    #
+    # A false wake - the TV, a conversation, a noise in the night - used to
+    # hold the satellite listening for Home Assistant's full 15 s timeout,
+    # ducking whatever was playing. Measured over a day: 15 of the kitchen's
+    # 21 runs had no words at all. Home Assistant reports STT_VAD_START once
+    # its own voice activity detector hears speech, so a run that has not
+    # seen one wake_no_speech_seconds after the wake word is ended here.
+    #
+    # Only once this process has seen Home Assistant send STT_VAD_START at
+    # all: a pipeline that never sends it would otherwise lose every command.
+    # Only for wake-word runs; a button press or a continued conversation
+    # keeps Home Assistant's own timing.
+
+    def _no_speech_seconds(self) -> float:
+        return max(0.0, float(getattr(self.state, "wake_no_speech_seconds", 0.0) or 0.0))
+
+    def _arm_no_speech(self) -> None:
+        self._cancel_no_speech()
+        seconds = self._no_speech_seconds()
+        if seconds <= 0.0:
+            return
+        gen = self._no_speech_gen
+        timer = threading.Timer(seconds, self._on_no_speech_timer, args=(gen,))
+        timer.daemon = True
+        self._no_speech_timer = timer
+        timer.start()
+
+    def _cancel_no_speech(self) -> None:
+        self._no_speech_gen += 1
+        timer, self._no_speech_timer = self._no_speech_timer, None
+        if timer is not None:
+            timer.cancel()
+
+    def _on_no_speech_timer(self, gen: int) -> None:
+        """Timer thread: hand over to the event loop, like the run watchdog."""
+        loop = self._loop
+        if loop is not None:
+            loop.call_soon_threadsafe(self._no_speech, gen)
+
+    def _no_speech(self, gen: int) -> None:
+        if gen != self._no_speech_gen or not self._is_streaming_audio:
+            return
+        self._no_speech_timer = None
+        if not getattr(self.state, "wake_vad_seen", False):
+            _LOGGER.info(
+                "No speech %.1f s after the wake word, but Home Assistant has not "
+                "yet been seen to report speech; leaving the run to it",
+                self._no_speech_seconds(),
+            )
+            self._finish_wake_clip("nospeech-kept")
+            return
+        _LOGGER.info("No speech %.1f s after the wake word; ending the run", self._no_speech_seconds())
+        self._finish_wake_clip("nospeech")
+        self._is_streaming_audio = False
+        self._continue_conversation = False
+        self._tts_played = False
+        self._processing = False
+        self._swallow_run_end = True
+        try:
+            self.send_messages([VoiceAssistantRequest(start=False)])
+        except Exception:  # noqa: BLE001 - a dead connection is cleaned up elsewhere
+            _LOGGER.exception("Could not ask Home Assistant to stop the silent run")
+        self.state.active_wake_words.discard(self.state.stop_word.id)
+        self._pipeline_active = False
+        self._end_run_watchdog()
+        self.unduck()
+        self._emit(LVAEvent.IDLE)
+
+    # ------------------------------------------------------------------
+    # BISCUIT: wake clips, for tuning the wake word on real audio
+    # ------------------------------------------------------------------
+    #
+    # With wake_clip_dir set, every wake word saves a WAV of the
+    # WAKE_CLIP_PRE_S before and at the detection - the audio the model fired
+    # on, which Home Assistant never receives - and up to WAKE_CLIP_POST_S of
+    # what followed. The name says how it went: "speech" (Home Assistant heard
+    # speech), "nospeech" (ended above), "nospeech-kept", or "ended" (the run
+    # ended before either). Rerunning the model over these at other cutoffs
+    # shows what a threshold change would do to real wakes and false ones.
+    # Written off the audio thread; only the newest wake_clip_max are kept.
+
+    def _begin_wake_clip(self, wake_word_phrase: str) -> None:
+        self._clip = None
+        if not getattr(self.state, "wake_clip_dir", None):
+            return
+        self._clip = {
+            "time": time.time(),
+            "wake_word": wake_word_phrase,
+            "pre": self._snapshot_idle(WAKE_CLIP_PRE_S),
+            "post": [],
+            "post_bytes": 0,
+        }
+
+    def _finish_wake_clip(self, outcome: str) -> None:
+        clip, self._clip = self._clip, None
+        if clip is None:
+            return
+        directory = getattr(self.state, "wake_clip_dir", None)
+        if not directory:
+            return
+        try:
+            _wake_clip_writer().put_nowait((
+                directory,
+                int(getattr(self.state, "wake_clip_max", 200) or 200),
+                clip["time"],
+                clip["wake_word"],
+                outcome,
+                clip["pre"],
+                b"".join(clip["post"]),
+            ))
+        except queue.Full:
+            _LOGGER.warning("Wake clip writer is behind; dropping a clip")
+
     # handle_audio â€” both channels in ONE message
     def handle_audio(self, audio_chunk: bytes, audio_chunk_2: Optional[bytes] = None) -> None:
         if self.state.muted:
@@ -1291,7 +1513,7 @@ class VoiceSatelliteProtocol(APIServer):
                 self._clear_preroll()
             return
         if not self._is_streaming_audio:
-            if self._preroll_seconds() > 0.0:
+            if self._keep_seconds() > 0.0:
                 now = time.monotonic()
                 if self._preroll and now - self._preroll_at > self.PREROLL_GAP_S:
                     # A gap in what this satellite saw - another connection
@@ -1301,7 +1523,7 @@ class VoiceSatelliteProtocol(APIServer):
                 self._preroll_at = now
                 self._preroll.append((audio_chunk, audio_chunk_2))
                 self._preroll_bytes += len(audio_chunk)
-                limit = int(self.PREROLL_KEEP_S * 16000) * 2
+                limit = int(self._keep_seconds() * 16000) * 2
                 while self._preroll and self._preroll_bytes - len(self._preroll[0][0]) >= limit:
                     self._preroll_bytes -= len(self._preroll.popleft()[0])
             return
@@ -1309,6 +1531,10 @@ class VoiceSatelliteProtocol(APIServer):
             # Streaming started some other way (button, continued
             # conversation): what was kept is stale by the time it next counts.
             self._clear_preroll()
+        clip = self._clip
+        if clip is not None and clip["post_bytes"] < WAKE_CLIP_POST_MAX_BYTES:
+            clip["post"].append(audio_chunk)
+            clip["post_bytes"] += len(audio_chunk)
         self._send_audio(audio_chunk, audio_chunk_2)
 
     # ------------------------------------------------------------------
@@ -1350,10 +1576,14 @@ class VoiceSatelliteProtocol(APIServer):
             "Starting audio streaming for: %s",
             wake_word_phrase,
         )
+        # Before the pre-roll is sent, which empties the idle buffer.
+        self._begin_wake_clip(wake_word_phrase)
         self.send_messages([VoiceAssistantRequest(start=True, wake_word_phrase=wake_word_phrase)])
         # The request first, so Home Assistant has a run to put the audio in.
         self._send_wake_preroll()
         self._is_streaming_audio = True
+        self._wake_stream_at = time.monotonic()
+        self._arm_no_speech()
         self._emit(LVAEvent.LISTENING)
 
     def _on_wakeup_sound_finished(self, wake_word_phrase: str) -> None:
@@ -1795,6 +2025,9 @@ class VoiceSatelliteProtocol(APIServer):
             self._disconnected()
 
     def _disconnected(self) -> None:
+        self._cancel_no_speech()
+        self._clip = None
+        self._swallow_run_end = False
         # Notify peripheral container that HA is no longer reachable
         self._emit(LVAEvent.DISCONNECTED)
         # ...which clears the ring, so show any timer still ringing or counting.
