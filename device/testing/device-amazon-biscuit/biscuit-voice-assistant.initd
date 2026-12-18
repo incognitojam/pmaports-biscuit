@@ -114,7 +114,8 @@ command="/usr/bin/biscuit-voice-assistant-wait.sh"
 #
 # Wake clips (--wake-clip-dir) keep the audio around each wake word, so the
 # wake threshold can be tuned on real wakes and false ones. They stay on the
-# device, root-only, newest 200 (about 30 MB). They are OFF unless
+# device, root-only, newest 200 (about 65 MB, stereo). Use a directory of
+# their own: one readable by others is refused. They are OFF unless
 # VA_WAKE_CLIP_DIR is set in conf.d: they record the room around every wake.
 # The path must not contain spaces.
 _VA_WAKE_CLIPS=""

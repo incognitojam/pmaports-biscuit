@@ -138,8 +138,13 @@ def _wake_clip_loop(q: "queue.Queue") -> None:
         directory, keep, stamp, wake_word, outcome, command, wake_input, pre_bytes = q.get()
         seq += 1
         try:
-            os.makedirs(directory, mode=0o700, exist_ok=True)
-            os.chmod(directory, 0o700)  # an existing directory keeps its mode
+            if not os.path.isdir(directory):
+                os.makedirs(directory, mode=0o700)
+            elif os.stat(directory).st_mode & 0o077:
+                # Never change the mode of a directory this did not make - it
+                # may be shared, like /opt/persist. Refuse it instead.
+                _LOGGER.warning("Wake clip directory %s is readable by others; not saving clips", directory)
+                continue
             safe_word = "".join(c if c.isalnum() else "_" for c in wake_word)[:32] or "wake"
             # Prefixed, so pruning only ever touches files this wrote; the
             # pid and sequence keep names unique across a clock step back.
