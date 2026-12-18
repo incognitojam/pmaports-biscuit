@@ -11,7 +11,8 @@
 # Changes: device start-up and options: the wake-input AGC, command-based
 #   microphone capture and the processed microphone profile; the peripheral API
 #   moved from a TCP listener to a root-only Unix socket; device build
-#   reporting; qualification instrumentation; the wake pre-roll option.
+#   reporting; qualification instrumentation; the wake pre-roll, no-speech
+#   timeout and wake clip options.
 from . import qualification_v1 as _qualification_v1
 import argparse
 import asyncio
@@ -317,6 +318,28 @@ async def main() -> None:
         "detection to send ahead of the live stream, so a command spoken "
         "straight after the wake word is not clipped. Rounded to whole input "
         "blocks, at most 1.0. Needs --listen-during-wake-sound (default: 0, off)",
+    )
+    parser.add_argument(
+        "--wake-no-speech-seconds",
+        type=float,
+        default=0.0,
+        help="End a wake-word run when Home Assistant has reported no speech "
+        "(STT_VAD_START) this many seconds after the wake word, instead of "
+        "waiting for its own timeout. Needs --listen-during-wake-sound "
+        "(default: 0, off)",
+    )
+    parser.add_argument(
+        "--wake-clip-dir",
+        default=None,
+        help="Save a WAV of each wake word (2 s before and at the detection, "
+        "up to 3 s after) here, named by how the run went. Needs "
+        "--listen-during-wake-sound (default: off)",
+    )
+    parser.add_argument(
+        "--wake-clip-max",
+        type=int,
+        default=200,
+        help="Newest wake clips to keep in --wake-clip-dir (default: 200)",
     )
     parser.add_argument(
         "--continue-conversation-delay",
@@ -725,6 +748,11 @@ async def main() -> None:
     state.device_build = build
     # Likewise: read by VoiceSatelliteProtocol._send_wake_preroll().
     state.wake_preroll_seconds = max(0.0, args.wake_preroll_seconds)
+    state.wake_no_speech_seconds = max(0.0, args.wake_no_speech_seconds)
+    state.wake_clip_dir = args.wake_clip_dir or None
+    state.wake_clip_max = max(1, args.wake_clip_max)
+    # Set by the first STT_VAD_START: proof this pipeline reports speech.
+    state.wake_vad_seen = False
 
     if args.wake_input_agc:
         _LOGGER.info(
@@ -1190,7 +1218,7 @@ def process_audio(state: ServerState, mic, block_size: int):
                     audio_chunk_2 = channel_chunks[1] if n_channels >= 2 else None
                     satellite = state.satellite
                     if satellite is not None and hasattr(satellite, "_is_streaming_audio"):
-                        satellite.handle_audio(audio_chunk, audio_chunk_2)
+                        satellite.handle_audio(audio_chunk, audio_chunk_2, wake_chunk=wake_audio_chunk)
 
                     assert micro_features is not None
                     micro_inputs.clear()
