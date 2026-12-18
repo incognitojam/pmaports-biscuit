@@ -50,7 +50,8 @@ word`, so the margin can be checked on real use.
 Wake clips save the 2 s before and at the detection, the audio the model fired
 on, which Home Assistant never receives, plus up to 3 s after. They are named by
 outcome (`speech`, `nospeech`, `nospeech-kept`, `ended`), so the model can be
-rerun over them at other cutoffs. They record the room around every wake, so
+rerun over them at other cutoffs. They are stereo: left is the command audio, right is
+what the wake model scored after the wake-input gain. They record the room around every wake, so
 they are off unless `VA_WAKE_CLIP_DIR` is set.
 
 ### Barge-in

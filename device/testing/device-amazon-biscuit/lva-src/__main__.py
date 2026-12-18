@@ -1218,7 +1218,7 @@ def process_audio(state: ServerState, mic, block_size: int):
                     audio_chunk_2 = channel_chunks[1] if n_channels >= 2 else None
                     satellite = state.satellite
                     if satellite is not None and hasattr(satellite, "_is_streaming_audio"):
-                        satellite.handle_audio(audio_chunk, audio_chunk_2)
+                        satellite.handle_audio(audio_chunk, audio_chunk_2, wake_chunk=wake_audio_chunk)
 
                     assert micro_features is not None
                     micro_inputs.clear()

@@ -116,6 +116,7 @@ command="/usr/bin/biscuit-voice-assistant-wait.sh"
 # wake threshold can be tuned on real wakes and false ones. They stay on the
 # device, root-only, newest 200 (about 30 MB). They are OFF unless
 # VA_WAKE_CLIP_DIR is set in conf.d: they record the room around every wake.
+# The path must not contain spaces.
 _VA_WAKE_CLIPS=""
 [ -n "${VA_WAKE_CLIP_DIR}" ] && _VA_WAKE_CLIPS="--wake-clip-dir ${VA_WAKE_CLIP_DIR}"
 #
