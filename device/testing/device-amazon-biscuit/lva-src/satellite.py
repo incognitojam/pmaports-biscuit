@@ -10,7 +10,7 @@
 # Changes: registration of the peripheral entities, timer ring ownership and
 #   re-display, ducking, qualification instrumentation, wake pre-roll (the
 #   command audio just before and at the wake word is sent, not dropped), the
-#   no-speech wake timeout, and saved wake clips.
+#   no-speech wake timeout, and saved wake and near-miss clips.
 """Voice satellite protocol."""
 
 from . import qualification_v1 as _qualification_v1
@@ -117,6 +117,10 @@ WAKE_CLIP_PRE_S = 2.0
 WAKE_CLIP_POST_S = 3.0
 WAKE_CLIP_POST_MAX_BYTES = int(WAKE_CLIP_POST_S * 16000) * 2
 WAKE_CLIP_PREFIX = "wakeclip-"
+# Near misses: the wake model came within reach of its cutoff and did not
+# fire. The clip ends shortly after the score fell back, so it is all before.
+NEAR_MISS_CLIP_S = 3.0
+NEAR_MISS_PREFIX = "nearmiss-"
 _WAKE_CLIP_QUEUE: "Optional[queue.Queue]" = None
 _WAKE_CLIP_LOCK = threading.Lock()
 
@@ -135,7 +139,7 @@ def _wake_clip_writer() -> "queue.Queue":
 def _wake_clip_loop(q: "queue.Queue") -> None:
     seq = 0
     while True:
-        directory, keep, stamp, wake_word, outcome, command, wake_input, pre_bytes = q.get()
+        directory, prefix, keep, stamp, wake_word, outcome, command, wake_input, pre_bytes = q.get()
         seq += 1
         try:
             if not os.path.isdir(directory):
@@ -149,7 +153,7 @@ def _wake_clip_loop(q: "queue.Queue") -> None:
             # Prefixed, so pruning only ever touches files this wrote; the
             # pid and sequence keep names unique across a clock step back.
             name = "%s%s-%03d-%d-%d-%s-%s-pre%dms.wav" % (
-                WAKE_CLIP_PREFIX,
+                prefix,
                 time.strftime("%Y%m%dT%H%M%S", time.localtime(stamp)),
                 int((stamp % 1) * 1000),
                 os.getpid(),
@@ -176,7 +180,7 @@ def _wake_clip_loop(q: "queue.Queue") -> None:
             os.replace(tmp, os.path.join(directory, name))
             clips = sorted(
                 f for f in os.listdir(directory)
-                if f.startswith(WAKE_CLIP_PREFIX) and f.endswith(".wav")
+                if f.startswith(prefix) and f.endswith(".wav")
             )
             for old in clips[: max(0, len(clips) - keep)]:
                 os.unlink(os.path.join(directory, old))
@@ -1358,7 +1362,7 @@ class VoiceSatelliteProtocol(APIServer):
         """How much idle audio to keep: enough for pre-roll and wake clips."""
         keep = self._preroll_seconds()
         if getattr(self.state, "wake_clip_dir", None):
-            keep = max(keep, WAKE_CLIP_PRE_S)
+            keep = max(keep, WAKE_CLIP_PRE_S, NEAR_MISS_CLIP_S)
         return keep
 
     def _snapshot_idle(self, seconds: float) -> Tuple[bytes, bytes]:
@@ -1521,6 +1525,7 @@ class VoiceSatelliteProtocol(APIServer):
         try:
             _wake_clip_writer().put_nowait((
                 directory,
+                WAKE_CLIP_PREFIX,
                 int(getattr(self.state, "wake_clip_max", 200) or 200),
                 clip["time"],
                 clip["wake_word"],
@@ -1531,6 +1536,34 @@ class VoiceSatelliteProtocol(APIServer):
             ))
         except queue.Full:
             _LOGGER.warning("Wake clip writer is behind; dropping a clip")
+
+    def wake_near_miss(self, wake_word_phrase: str, peak: float) -> None:
+        """Audio thread: the wake model peaked at `peak`, under its cutoff.
+
+        Saves the idle audio that led up to it, if wake clips are on. Not
+        while a run is active: the buffer then is stale, or the satellite's
+        own voice.
+        """
+        directory = getattr(self.state, "wake_clip_dir", None)
+        if not directory or self._pipeline_active or self._is_streaming_audio or self.state.muted:
+            return
+        command, wake_input = self._snapshot_idle(NEAR_MISS_CLIP_S)
+        if not command:
+            return
+        try:
+            _wake_clip_writer().put_nowait((
+                directory,
+                NEAR_MISS_PREFIX,
+                int(getattr(self.state, "wake_clip_max", 200) or 200),
+                time.time(),
+                wake_word_phrase,
+                "p%03d" % int(round(peak * 100)),
+                command,
+                wake_input,
+                len(command),
+            ))
+        except queue.Full:
+            _LOGGER.warning("Wake clip writer is behind; dropping a near-miss clip")
 
     # handle_audio â€” both channels in ONE message
     def handle_audio(
