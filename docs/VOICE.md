@@ -54,6 +54,16 @@ rerun over them at other cutoffs. They are stereo: left is the command audio, ri
 what the wake model scored after the wake-input gain. They record the room around every wake, so
 they are off unless `VA_WAKE_CLIP_DIR` is set.
 
+### Missed wakes
+
+"Alexa" run straight into a command often doesn't wake the Dot at all. The wake
+model averages its output over a sliding window and fires above the cutoff
+(0.55 bedroom, 0.65 kitchen). `--wake-near-miss-score` logs the peak of every
+rise that comes close without firing, and of every detection, and saves the
+3 s before a near miss when wake clips are on. Whether missed run-on wakes peak
+just under the cutoff (a threshold change) or far below it (a model change)
+decides the fix.
+
 ### Barge-in
 
 - Track explicit speaking state for TTS and announcements. On a wake word while

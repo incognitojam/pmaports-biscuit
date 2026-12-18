@@ -12,7 +12,7 @@
 #   microphone capture and the processed microphone profile; the peripheral API
 #   moved from a TCP listener to a root-only Unix socket; device build
 #   reporting; qualification instrumentation; the wake pre-roll, no-speech
-#   timeout and wake clip options.
+#   timeout and wake clip options; wake scores and near misses.
 from . import qualification_v1 as _qualification_v1
 import argparse
 import asyncio
@@ -334,6 +334,15 @@ async def main() -> None:
         help="Save a WAV of each wake word (2 s before and at the detection, "
         "up to 3 s after) here, named by how the run went. Needs "
         "--listen-during-wake-sound (default: off)",
+    )
+    parser.add_argument(
+        "--wake-near-miss-score",
+        type=float,
+        default=0.0,
+        help="Log each time a microWakeWord score rises to this without "
+        "reaching the cutoff, with its peak, and save a near-miss clip when "
+        "--wake-clip-dir is set. Every detection logs its score too "
+        "(default: 0, off)",
     )
     parser.add_argument(
         "--wake-clip-max",
@@ -753,6 +762,7 @@ async def main() -> None:
     state.wake_clip_max = max(1, args.wake_clip_max)
     # Set by the first STT_VAD_START: proof this pipeline reports speech.
     state.wake_vad_seen = False
+    state.wake_near_miss_score = max(0.0, args.wake_near_miss_score)
 
     if args.wake_input_agc:
         _LOGGER.info(
@@ -1057,6 +1067,11 @@ def process_audio(state: ServerState, mic, block_size: int):
     has_oww = False
 
     last_active: Optional[float] = None
+    # Per wake word index: the peak score of the current rise above the
+    # near-miss score, and whether that rise fired. See below.
+    near_peak: dict = {}
+    near_fired: dict = {}
+    was_above: dict = {}
     webrtc: Optional[WebRTCProcessor] = None
     wake_agc: Optional[WakeInputAgc] = None
     if state.wake_input_agc is not None:
@@ -1255,10 +1270,47 @@ def process_audio(state: ServerState, mic, block_size: int):
                             # set microWakeWord cutoff
                             wake_word.probability_cutoff = threshold
 
+                            # The library's process_streaming() is this
+                            # same comparison; the score is needed for the
+                            # log and for near misses, so do it here.
+                            near = getattr(state, "wake_near_miss_score", 0.0) or 0.0
                             for micro_input in micro_inputs:
-                                if wake_word.process_streaming(micro_input):
-                                    wake_word.debug_probabilities = True
+                                prob = wake_word.process_streaming_prob(micro_input)
+                                if prob is None:
+                                    continue
+                                above = prob > threshold
+                                if above:
+                                    if not was_above.get(wake_word_index):
+                                        _LOGGER.info(
+                                            "Wake word '%s' score %.2f (cutoff %.2f)",
+                                            wake_word.wake_word, prob, threshold,  # type: ignore[union-attr]
+                                        )
                                     activated = True
+                                    near_fired[wake_word_index] = True
+                                was_above[wake_word_index] = above
+                                if near <= 0.0 or near >= threshold:
+                                    continue
+                                if prob >= near:
+                                    near_peak[wake_word_index] = max(prob, near_peak.get(wake_word_index, 0.0))
+                                elif wake_word_index in near_peak:
+                                    # The rise is over: it either fired or
+                                    # came close. Only the second is news.
+                                    peak = near_peak.pop(wake_word_index)
+                                    if near_fired.pop(wake_word_index, False):
+                                        _LOGGER.info(
+                                            "Wake word '%s' fired: peak %.2f (cutoff %.2f)",
+                                            wake_word.wake_word, peak, threshold,  # type: ignore[union-attr]
+                                        )
+                                    else:
+                                        _LOGGER.info(
+                                            "Wake word '%s' near miss: peak %.2f (cutoff %.2f)",
+                                            wake_word.wake_word, peak, threshold,  # type: ignore[union-attr]
+                                        )
+                                        satellite = state.satellite
+                                        if satellite is not None and not state.muted:
+                                            satellite.wake_near_miss(wake_word.wake_word, peak)  # type: ignore[union-attr]
+                                else:
+                                    near_fired.pop(wake_word_index, None)
                         elif isinstance(wake_word, OpenWakeWord):
                             for oww_input in oww_inputs:
                                 for prob in wake_word.process_streaming(oww_input):
